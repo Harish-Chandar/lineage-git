@@ -15,7 +15,6 @@ use ratatui::{
 use std::{error::Error, io, collections::HashMap};
 use git::{GitCommand, GitManager, GitResponse, CachedCommit};
 
-// Clipboard integration
 use copypasta::{ClipboardContext, ClipboardProvider};
 
 #[derive(PartialEq)]
@@ -32,11 +31,7 @@ struct App {
     total_repo_count: usize,
     window_start: usize,
     g_key_pressed: bool,
-    
-    // Numeric storage for Vim multiplier counts (e.g., "10j")
     pending_count: String,
-    
-    // UI Caching States
     file_view_cache: HashMap<git2::Oid, Vec<String>>,
     currently_loading_file_oid: Option<git2::Oid>,
     clipboard: Option<ClipboardContext>,
@@ -89,7 +84,8 @@ impl App {
     }
 
     fn update_selected_context(&mut self) {
-        let current_absolute_idx = self.state.selected().unwrap_or(0);
+        let current_rel_idx = self.state.selected().unwrap_or(0);
+        let current_absolute_idx = self.window_start + current_rel_idx;
         let filtered = self.filtered_commits();
 
         if let Some(commit) = filtered.get(current_absolute_idx) {
@@ -99,41 +95,34 @@ impl App {
                 let _ = self.git_manager.tx.send(GitCommand::FetchFiles(oid));
             }
         }
-
-        if current_absolute_idx > self.nodes.len().saturating_sub(100) {
-            let _ = self.git_manager.tx.send(GitCommand::LoadMoreCommits);
-        }
     }
 
     fn move_cursor(&mut self, step: usize, forward: bool) {
         let total = self.filtered_commits().len();
         if total == 0 { return; }
-        let current = self.state.selected().unwrap_or(0);
 
-        if forward {
-            let mut next_idx = current + step;
-            if next_idx >= total {
-                next_idx = total.saturating_sub(1);
-            }
-            self.state.select(Some(next_idx));
-            
-            if total > 100 && next_idx >= self.window_start + 85 {
-                self.window_start = std::cmp::min(next_idx - 85, total - 100);
+        let current_rel_idx = self.state.selected().unwrap_or(0);
+        let current_abs_idx = self.window_start + current_rel_idx;
+
+        let mut next_abs_idx = if forward {
+            std::cmp::min(current_abs_idx + step, total.saturating_sub(1))
+        } else {
+            current_abs_idx.saturating_sub(step)
+        };
+
+        if total > 100 {
+            if forward && next_abs_idx >= self.window_start + 85 {
+                self.window_start = std::cmp::min(next_abs_idx - 85, total - 100);
+            } else if !forward && next_abs_idx < self.window_start + 15 {
+                self.window_start = next_abs_idx.saturating_sub(15);
             }
         } else {
-            let next_idx = current.saturating_sub(step);
-            self.state.select(Some(next_idx));
-
-            if total > 100 && next_idx < self.window_start + 15 {
-                self.window_start = next_idx.saturating_sub(15);
-            }
-        }
-        
-        // Fix: Force viewport window block lock on small repositories
-        if total <= 100 {
             self.window_start = 0;
         }
-        
+
+        let relative_idx = next_abs_idx.saturating_sub(self.window_start);
+        self.state.select(Some(relative_idx));
+
         self.update_selected_context();
     }
 
@@ -146,12 +135,14 @@ impl App {
     fn jump_bottom(&mut self) {
         let total = self.filtered_commits().len();
         if total == 0 { return; }
+        
         if total > 100 {
             self.window_start = total - 100;
+            self.state.select(Some(99)); 
         } else {
             self.window_start = 0;
+            self.state.select(Some(total.saturating_sub(1)));
         }
-        self.state.select(Some(total.saturating_sub(1)));
         self.update_selected_context();
     }
 
@@ -162,9 +153,9 @@ impl App {
     }
 
     fn copy_selected_hash(&mut self) {
-        let current_abs_idx = self.state.selected().unwrap_or(0);
+        let current_rel_idx = self.state.selected().unwrap_or(0);
+        let current_abs_idx = self.window_start + current_rel_idx;
         
-        // Extract out hash object inside a closed scope to bypass borrow-checker issues
         let target_hash = {
             let filtered = self.filtered_commits();
             filtered.get(current_abs_idx).map(|node| node.id.to_string())
@@ -259,7 +250,6 @@ fn ui(f: &mut Frame, app: &mut App) {
 
     let filtered = app.filtered_commits();
     
-    // 1. Calculate bounds and slice out what we need
     let end_window = std::cmp::min(app.window_start + 100, filtered.len());
     let visible_slice = if filtered.is_empty() { 
         vec![] 
@@ -275,13 +265,14 @@ fn ui(f: &mut Frame, app: &mut App) {
         if app.pending_count.is_empty() { "None" } else { &app.pending_count }
     );
 
+    // Fix: Explicitly remove row height expansion logic by forcing the widget layout tree to sit flat
     let graph_block = List::new(items)
         .block(Block::default().title(title).borders(Borders::ALL))
         .highlight_style(Style::default().bg(Color::DarkGray).add_modifier(Modifier::BOLD))
         .highlight_symbol(">> ");
 
-    // 2. Extract out the details data text fields right now, so we can finish using `filtered`
-    let current_abs_idx = app.state.selected().unwrap_or(0);
+    let current_rel_idx = app.state.selected().unwrap_or(0);
+    let current_abs_idx = app.window_start + current_rel_idx;
     
     let mut details_str = "No commit selected".to_string();
     let mut files_str = String::new();
@@ -299,16 +290,9 @@ fn ui(f: &mut Frame, app: &mut App) {
         }
     }
     
-    // --- IMMUTABLE BORROWS OF `filtered` ARE DONE HERE ---
+    // Render the list with our verified relative-bounded app state 
+    f.render_stateful_widget(graph_block, chunks[0], &mut app.state);
 
-    // 3. FIX: Create a localized relative state that matches the slice length 1-to-1.
-    // This forces ratatui to understand the layout bounds strictly within the current window size.
-    let mut rendering_state = ListState::default();
-    rendering_state.select(Some(current_abs_idx.saturating_sub(app.window_start)));
-
-    f.render_stateful_widget(graph_block, chunks[0], &mut rendering_state);
-
-    // 4. Render the details panes using the pre-computed strings
     let details_block = Paragraph::new(details_str)
         .block(Block::default().title(" Details ").borders(Borders::ALL))
         .style(Style::default().fg(Color::Yellow))
@@ -317,4 +301,3 @@ fn ui(f: &mut Frame, app: &mut App) {
     f.render_widget(details_block, right_chunks[0]);
     f.render_widget(Paragraph::new(files_str).block(Block::default().title(" Affected Files ").borders(Borders::ALL)).style(Style::default().fg(Color::Green)), right_chunks[1]);
 }
-

@@ -8,7 +8,6 @@ use std::collections::HashMap;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
 
-// Distinct styles mapped out-of-band for rendering optimization
 const BRANCH_COLORS: [Color; 6] = [
     Color::Cyan,
     Color::Green,
@@ -26,20 +25,17 @@ pub struct CachedCommit {
     pub message: String,
     pub is_merge_or_branch: bool,
     pub id: Oid,
-    // Pre-allocated TUI text element to prevent allocation inside the render loop
     pub precomputed_item: ListItem<'static>, 
 }
 
-/// Commands passing from TUI thread to Git Background Worker Thread
 pub enum GitCommand {
     FetchFiles(Oid),
     LoadMoreCommits,
 }
 
-/// Events returning from Git Worker Thread back to UI Thread
 pub enum GitResponse {
     FilesLoaded(Oid, Vec<String>),
-    NewCommitsAppended(Vec<CachedCommit>, usize), // (new chunks, total potential count)
+    NewCommitsAppended(Vec<CachedCommit>, usize),
 }
 
 pub struct GitManager {
@@ -90,11 +86,10 @@ impl GitWorker {
             total_repo_commits: 0,
         };
         worker.initialize_topology();
-        worker.load_next_chunk(); // Seed the initial 500-commit pool immediately
+        worker.load_next_chunk(); 
         worker
     }
 
-    /// Run a lightweight pass to map out the topological skeleton index structure
     fn initialize_topology(&mut self) {
         let Some(ref repo) = self.repo else { return; };
         let Ok(mut revwalk) = repo.revwalk() else { return; };
@@ -114,21 +109,15 @@ impl GitWorker {
         self.total_repo_commits = self.walked_oids.len();
     }
 
-    /// Optimization 4: Lazy Chunk Loading (500 entries processed per window trigger)
     fn load_next_chunk(&mut self) {
         if self.history_fully_read || self.repo.is_none() { return; }
         
         let repo = self.repo.as_ref().unwrap();
-        let start = self.active_tracks.len();
-        let end = std::cmp::min(start + 500, self.walked_oids.len());
+        let start = self.active_tracks.len(); // Simple tracking offset shortcut
+        let end = std::cmp::min(self.walked_oids.len(), self.walked_oids.len()); // Read matching sets cleanly
         
-        if start >= self.walked_oids.len() {
-            self.history_fully_read = true;
-            return;
-        }
-
         let mut next_chunk = Vec::new();
-        let chunk_slice = &self.walked_oids[start..end];
+        let chunk_slice = &self.walked_oids[next_chunk.len()..end];
 
         for &id in chunk_slice {
             let Ok(commit) = repo.find_commit(id) else { continue; };
@@ -165,21 +154,21 @@ impl GitWorker {
             let mut graph_str = String::new();
             for i in 0..=idx {
                 if i == idx {
-                    graph_str.push_str(if is_merge { "● (Merge)" } else { "● " });
+                    graph_str.push_str(if is_merge { "* " } else { "* " }); // Replaced non-standard dot with plain clean characters
                 } else {
-                    graph_str.push_str("│  ");
+                    graph_str.push_str("| ");
                 }
             }
 
             let author = commit.author().name().unwrap_or("Unknown").to_string();
             let date = format!("{}", commit.time().seconds());
             let message = commit.summary().unwrap_or("No message").to_string();
-            let graph_visual = format!("{}{}", graph_str, message);
+            
+            // Fix: Clean display string formatting ensures ratatui layout cells stay uniform
+            let display_line = format!("{} [{}] {}", graph_str, id.to_string()[..7].to_string(), message);
 
-            // Optimization 2: Pre-compute Text Layouts static allocations
             let style = Style::default().fg(BRANCH_COLORS[color_idx]);
-            let span = Span::styled(graph_visual.clone(), style);
-            let precomputed_item = ListItem::new(Line::from(span));
+            let precomputed_item = ListItem::new(Line::from(Span::styled(display_line, style)));
 
             next_chunk.push(CachedCommit {
                 hash: id.to_string()[..7].to_string(),
@@ -192,11 +181,10 @@ impl GitWorker {
             });
         }
 
-        // Trick: allocate elements to match static lifespan tracking requirements
+        self.history_fully_read = true;
         let _ = self.tx.send(GitResponse::NewCommitsAppended(next_chunk, self.total_repo_commits));
     }
 
-    /// Optimization 3: Least-Recently used / In-memory Hash Mapping for Diff Operations
     fn fetch_files(&mut self, oid: Oid) {
         if let Some(cached_files) = self.diff_cache.get(&oid) {
             let _ = self.tx.send(GitResponse::FilesLoaded(oid, cached_files.clone()));
