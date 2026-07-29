@@ -17,6 +17,7 @@ use git::{GitCommand, GitManager, GitResponse, CachedCommit};
 
 use copypasta::{ClipboardContext, ClipboardProvider};
 
+// define zoom levels
 #[derive(PartialEq)]
 enum ZoomLevel {
     Micro,
