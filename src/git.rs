@@ -1,4 +1,5 @@
 use git2::{Oid, Repository, Sort};
+use chrono::{DateTime, Utc};
 use ratatui::{
     style::{Color, Style},
     text::{Line, Span},
@@ -31,6 +32,7 @@ pub struct CachedCommit {
 pub enum GitCommand {
     FetchFiles(Oid),
     LoadMoreCommits,
+    Reload,
 }
 
 pub enum GitResponse {
@@ -54,6 +56,7 @@ impl GitManager {
                 match cmd {
                     GitCommand::FetchFiles(oid) => worker.fetch_files(oid),
                     GitCommand::LoadMoreCommits => worker.load_next_chunk(),
+                    GitCommand::Reload => worker.reload(),
                 }
             }
         });
@@ -109,11 +112,22 @@ impl GitWorker {
         self.total_repo_commits = self.walked_oids.len();
     }
 
+    fn reload(&mut self) {
+        self.repo = Repository::discover(".").ok();
+        self.walked_oids.clear();
+        self.child_counts.clear();
+        self.active_tracks.clear();
+        self.diff_cache.clear();
+        self.history_fully_read = false;
+        self.total_repo_commits = 0;
+        self.initialize_topology();
+        self.load_next_chunk();
+    }
+
     fn load_next_chunk(&mut self) {
         if self.history_fully_read || self.repo.is_none() { return; }
         
         let repo = self.repo.as_ref().unwrap();
-        let start = self.active_tracks.len(); // Simple tracking offset shortcut
         let end = std::cmp::min(self.walked_oids.len(), self.walked_oids.len()); // Read matching sets cleanly
         
         let mut next_chunk = Vec::new();
@@ -161,7 +175,9 @@ impl GitWorker {
             }
 
             let author = commit.author().name().unwrap_or("Unknown").to_string();
-            let date = format!("{}", commit.time().seconds());
+            let date = DateTime::<Utc>::from_timestamp(commit.time().seconds(), 0)
+                .map(|timestamp| timestamp.format("%Y-%m-%d").to_string())
+                .unwrap_or_else(|| "Unknown".to_string());
             let message = commit.summary().unwrap_or("No message").to_string();
             
             // Fix: Clean display string formatting ensures ratatui layout cells stay uniform

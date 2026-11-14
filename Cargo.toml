@@ -13,3 +13,4 @@ crossterm = "0.27.0"
 ratatui = "0.26.0"
 git2 = "0.18"
 copypasta = "0.10.1"
+chrono = { version = "0.4", default-features = false, features = ["clock"] }

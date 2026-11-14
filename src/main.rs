@@ -67,6 +67,7 @@ impl App {
                         self.update_selected_context();
                     }
                 }
+
                 GitResponse::FilesLoaded(oid, file_list) => {
                     self.file_view_cache.insert(oid, file_list);
                     if self.currently_loading_file_oid == Some(oid) {
@@ -75,6 +76,16 @@ impl App {
                 }
             }
         }
+    }
+
+    fn refresh(&mut self) {
+        self.nodes.clear();
+        self.total_repo_count = 0;
+        self.window_start = 0;
+        self.state.select(None);
+        self.file_view_cache.clear();
+        self.currently_loading_file_oid = None;
+        let _ = self.git_manager.tx.send(GitCommand::Reload);
     }
 
     fn filtered_commits(&self) -> Vec<&CachedCommit> {
@@ -105,7 +116,7 @@ impl App {
         let current_rel_idx = self.state.selected().unwrap_or(0);
         let current_abs_idx = self.window_start + current_rel_idx;
 
-        let mut next_abs_idx = if forward {
+        let next_abs_idx = if forward {
             std::cmp::min(current_abs_idx + step, total.saturating_sub(1))
         } else {
             current_abs_idx.saturating_sub(step)
@@ -215,6 +226,10 @@ fn run_app<B: Backend>(terminal: &mut Terminal<B>, app: &mut App) -> io::Result<
                     }
                     KeyCode::Enter => {
                         app.copy_selected_hash();
+                    }
+                    KeyCode::Char('r') => {
+                        app.refresh();
+                        app.g_key_pressed = false;
                     }
                     KeyCode::Char('z') => {
                         app.zoom_level = if app.zoom_level == ZoomLevel::Micro { ZoomLevel::Macro } else { ZoomLevel::Micro };
