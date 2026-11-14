@@ -129,6 +129,7 @@ tree, so they produce an empty file list.
 | `G` | Jump to the bottom |
 | `z` | Toggle Micro/Macro view |
 | `r` | Refresh repository history |
+| `h` / `l` | Move between the commit tree, affected files, and diff views |
 | Enter | Copy the selected short commit hash |
 
 ## Dependencies
@@ -155,5 +156,11 @@ unit, and aborts on panic to favor a small optimized binary.
 - Git dates are displayed in `YYYY-MM-DD` form using the commit timestamp in
   UTC.
 - Pressing `r` reloads repository history and clears the UI caches.
+- From the home view, `l` opens the affected-files and diff view. In that view,
+  `j` and `k` select files, then scroll the selected unified diff. `h` moves
+  back through those panes and returns to the home view.
+- File paths are sent to the UI before their patches are ready. Unified diffs
+  are generated on a separate worker thread and replace the loading placeholder
+  asynchronously.
 - The worker thread is stopped when its command receiver is dropped during
   application shutdown.

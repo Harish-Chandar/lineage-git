@@ -1,13 +1,13 @@
-use git2::{Oid, Repository, Sort};
 use chrono::{DateTime, Utc};
+use git2::{DiffFormat, DiffOptions, Oid, Repository, Sort};
 use ratatui::{
     style::{Color, Style},
     text::{Line, Span},
     widgets::ListItem,
 };
-use std::collections::HashMap;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
+use std::{collections::HashMap, path::PathBuf};
 
 const BRANCH_COLORS: [Color; 6] = [
     Color::Cyan,
@@ -26,7 +26,13 @@ pub struct CachedCommit {
     pub message: String,
     pub is_merge_or_branch: bool,
     pub id: Oid,
-    pub precomputed_item: ListItem<'static>, 
+    pub precomputed_item: ListItem<'static>,
+}
+
+#[derive(Clone)]
+pub struct FileChange {
+    pub path: String,
+    pub diff: String,
 }
 
 pub enum GitCommand {
@@ -36,7 +42,8 @@ pub enum GitCommand {
 }
 
 pub enum GitResponse {
-    FilesLoaded(Oid, Vec<String>),
+    FilesLoaded(Oid, Vec<FileChange>),
+    DiffsLoaded(Oid, Vec<FileChange>),
     NewCommitsAppended(Vec<CachedCommit>, usize),
 }
 
@@ -61,7 +68,10 @@ impl GitManager {
             }
         });
 
-        GitManager { tx: tx_to_worker, rx: rx_from_worker }
+        GitManager {
+            tx: tx_to_worker,
+            rx: rx_from_worker,
+        }
     }
 }
 
@@ -71,7 +81,6 @@ struct GitWorker {
     walked_oids: Vec<Oid>,
     child_counts: HashMap<Oid, usize>,
     active_tracks: Vec<Oid>,
-    diff_cache: HashMap<Oid, Vec<String>>,
     history_fully_read: bool,
     total_repo_commits: usize,
 }
@@ -84,20 +93,25 @@ impl GitWorker {
             walked_oids: Vec::new(),
             child_counts: HashMap::new(),
             active_tracks: Vec::new(),
-            diff_cache: HashMap::new(),
             history_fully_read: false,
             total_repo_commits: 0,
         };
         worker.initialize_topology();
-        worker.load_next_chunk(); 
+        worker.load_next_chunk();
         worker
     }
 
     fn initialize_topology(&mut self) {
-        let Some(ref repo) = self.repo else { return; };
-        let Ok(mut revwalk) = repo.revwalk() else { return; };
+        let Some(ref repo) = self.repo else {
+            return;
+        };
+        let Ok(mut revwalk) = repo.revwalk() else {
+            return;
+        };
         let _ = revwalk.set_sorting(Sort::TOPOLOGICAL | Sort::TIME);
-        if revwalk.push_head().is_err() { return; }
+        if revwalk.push_head().is_err() {
+            return;
+        }
 
         for oid_res in revwalk {
             if let Ok(oid) = oid_res {
@@ -117,7 +131,6 @@ impl GitWorker {
         self.walked_oids.clear();
         self.child_counts.clear();
         self.active_tracks.clear();
-        self.diff_cache.clear();
         self.history_fully_read = false;
         self.total_repo_commits = 0;
         self.initialize_topology();
@@ -125,16 +138,20 @@ impl GitWorker {
     }
 
     fn load_next_chunk(&mut self) {
-        if self.history_fully_read || self.repo.is_none() { return; }
-        
+        if self.history_fully_read || self.repo.is_none() {
+            return;
+        }
+
         let repo = self.repo.as_ref().unwrap();
         let end = std::cmp::min(self.walked_oids.len(), self.walked_oids.len()); // Read matching sets cleanly
-        
+
         let mut next_chunk = Vec::new();
         let chunk_slice = &self.walked_oids[next_chunk.len()..end];
 
         for &id in chunk_slice {
-            let Ok(commit) = repo.find_commit(id) else { continue; };
+            let Ok(commit) = repo.find_commit(id) else {
+                continue;
+            };
             let parent_count = commit.parent_count();
             let is_branch_point = self.child_counts.get(&id).cloned().unwrap_or(0) > 1;
             let is_merge = parent_count > 1;
@@ -179,9 +196,14 @@ impl GitWorker {
                 .map(|timestamp| timestamp.format("%Y-%m-%d").to_string())
                 .unwrap_or_else(|| "Unknown".to_string());
             let message = commit.summary().unwrap_or("No message").to_string();
-            
+
             // Fix: Clean display string formatting ensures ratatui layout cells stay uniform
-            let display_line = format!("{} [{}] {}", graph_str, id.to_string()[..7].to_string(), message);
+            let display_line = format!(
+                "{} [{}] {}",
+                graph_str,
+                id.to_string()[..7].to_string(),
+                message
+            );
 
             let style = Style::default().fg(BRANCH_COLORS[color_idx]);
             let precomputed_item = ListItem::new(Line::from(Span::styled(display_line, style)));
@@ -198,36 +220,112 @@ impl GitWorker {
         }
 
         self.history_fully_read = true;
-        let _ = self.tx.send(GitResponse::NewCommitsAppended(next_chunk, self.total_repo_commits));
+        let _ = self.tx.send(GitResponse::NewCommitsAppended(
+            next_chunk,
+            self.total_repo_commits,
+        ));
     }
 
     fn fetch_files(&mut self, oid: Oid) {
-        if let Some(cached_files) = self.diff_cache.get(&oid) {
-            let _ = self.tx.send(GitResponse::FilesLoaded(oid, cached_files.clone()));
+        let Some(repo) = self.repo.as_ref() else {
+            let _ = self.tx.send(GitResponse::FilesLoaded(oid, Vec::new()));
             return;
-        }
+        };
+        let Ok(commit) = repo.find_commit(oid) else {
+            let _ = self.tx.send(GitResponse::FilesLoaded(oid, Vec::new()));
+            return;
+        };
+        let Some(parent_tree) = commit.parent(0).ok().and_then(|parent| parent.tree().ok()) else {
+            let _ = self.tx.send(GitResponse::FilesLoaded(oid, Vec::new()));
+            return;
+        };
+        let Ok(tree) = commit.tree() else {
+            let _ = self.tx.send(GitResponse::FilesLoaded(oid, Vec::new()));
+            return;
+        };
+        let Ok(diff) = repo.diff_tree_to_tree(Some(&parent_tree), Some(&tree), None) else {
+            let _ = self.tx.send(GitResponse::FilesLoaded(oid, Vec::new()));
+            return;
+        };
 
-        let mut files = Vec::new();
-        if let Some(ref repo) = self.repo {
-            if let Ok(commit) = repo.find_commit(oid) {
-                if commit.parent_count() > 0 {
-                    if let Ok(parent_tree) = commit.parent(0).and_then(|p| p.tree()) {
-                        if let Ok(tree) = commit.tree() {
-                            if let Ok(diff) = repo.diff_tree_to_tree(Some(&parent_tree), Some(&tree), None) {
-                                let _ = diff.foreach(&mut |delta, _| {
-                                    if let Some(path) = delta.new_file().path() {
-                                        files.push(format!("> {}  [*]", path.display()));
-                                    }
-                                    true
-                                }, None, None, None);
-                            }
+        let paths: Vec<String> = diff
+            .deltas()
+            .filter_map(|delta| {
+                delta
+                    .new_file()
+                    .path()
+                    .or_else(|| delta.old_file().path())
+                    .map(|path| path.display().to_string())
+            })
+            .collect();
+        let files = paths
+            .iter()
+            .map(|path| FileChange {
+                path: path.clone(),
+                diff: "Loading diff...".to_string(),
+            })
+            .collect::<Vec<_>>();
+        let _ = self.tx.send(GitResponse::FilesLoaded(oid, files.clone()));
+
+        let repo_path = repo.path().to_path_buf();
+        let tx = self.tx.clone();
+        thread::spawn(move || {
+            let diffs = load_file_diffs(repo_path, oid, paths);
+            let _ = tx.send(GitResponse::DiffsLoaded(oid, diffs));
+        });
+    }
+}
+
+fn load_file_diffs(repo_path: PathBuf, oid: Oid, paths: Vec<String>) -> Vec<FileChange> {
+    let Ok(repo) = Repository::open(repo_path) else {
+        return paths
+            .into_iter()
+            .map(|path| FileChange {
+                path,
+                diff: "Unable to load diff".to_string(),
+            })
+            .collect();
+    };
+    let Ok(commit) = repo.find_commit(oid) else {
+        return Vec::new();
+    };
+    let Some(parent_tree) = commit.parent(0).ok().and_then(|parent| parent.tree().ok()) else {
+        return Vec::new();
+    };
+    let Ok(tree) = commit.tree() else {
+        return Vec::new();
+    };
+
+    paths
+        .into_iter()
+        .map(|path| {
+            let mut patch = String::new();
+            let mut options = DiffOptions::new();
+            options.pathspec(&path);
+            let diff = repo.diff_tree_to_tree(Some(&parent_tree), Some(&tree), Some(&mut options));
+            let is_binary = diff
+                .as_ref()
+                .ok()
+                .and_then(|diff| diff.get_delta(0))
+                .map(|delta| delta.new_file().is_binary() || delta.old_file().is_binary())
+                .unwrap_or(false);
+
+            if !is_binary {
+                if let Ok(diff) = diff {
+                    let _ = diff.print(DiffFormat::Patch, |_delta, _hunk, line| {
+                        match line.origin() {
+                            '+' | '-' | ' ' | '=' | '>' | '<' => patch.push(line.origin()),
+                            _ => {}
                         }
-                    }
+                        patch.push_str(std::str::from_utf8(line.content()).unwrap_or(""));
+                        true
+                    });
                 }
             }
-        }
-
-        self.diff_cache.insert(oid, files.clone());
-        let _ = self.tx.send(GitResponse::FilesLoaded(oid, files));
-    }
+            if is_binary || patch.is_empty() {
+                patch = "File is not human readable".to_string();
+            }
+            FileChange { path, diff: patch }
+        })
+        .collect()
 }
