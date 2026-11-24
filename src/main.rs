@@ -47,6 +47,7 @@ struct App {
     selected_file: usize,
     diff_scroll: u16,
     clipboard: Option<ClipboardContext>,
+    not_a_git_repo: bool,
 }
 
 impl App {
@@ -66,6 +67,7 @@ impl App {
             selected_file: 0,
             diff_scroll: 0,
             clipboard: ClipboardContext::new().ok(),
+            not_a_git_repo: false,
         }
     }
 
@@ -93,6 +95,12 @@ impl App {
                         self.currently_loading_file_oid = None;
                     }
                 }
+                GitResponse::NotAGitRepository => {
+                    self.not_a_git_repo = true;
+                    self.nodes.clear();
+                    self.total_repo_count = 0;
+                    self.state.select(None);
+                }
             }
         }
     }
@@ -107,6 +115,7 @@ impl App {
         self.focus = Focus::Home;
         self.selected_file = 0;
         self.diff_scroll = 0;
+        self.not_a_git_repo = false;
         let _ = self.git_manager.tx.send(GitCommand::Reload);
     }
 
@@ -462,6 +471,36 @@ fn ui(f: &mut Frame, app: &mut App) {
                     String::new()
                 }
             });
+        
+        // Display error message if not a git repository
+        if app.not_a_git_repo {
+            f.render_widget(
+                Paragraph::new("   Not a git repository  ")
+                    .block(Block::default().title(" lineage ").borders(Borders::ALL))
+                    .style(Style::default().fg(Color::Red).add_modifier(Modifier::BOLD))
+                    .alignment(ratatui::layout::Alignment::Center),
+                chunks[0],
+            );
+            f.render_widget(
+                Paragraph::new(details_str)
+                    .block(Block::default().title(" Details ").borders(Borders::ALL))
+                    .style(Style::default().fg(Color::Yellow))
+                    .wrap(Wrap { trim: false }),
+                right_chunks[0],
+            );
+            f.render_widget(
+                Paragraph::new(files)
+                    .block(
+                        Block::default()
+                            .title(" Affected Files ")
+                            .borders(Borders::ALL),
+                    )
+                    .style(Style::default().fg(Color::Green)),
+                right_chunks[1],
+            );
+            return;
+        }
+        
         f.render_stateful_widget(graph_block, chunks[0], &mut app.state);
         f.render_widget(
             Paragraph::new(details_str)

@@ -37,7 +37,6 @@ pub struct FileChange {
 
 pub enum GitCommand {
     FetchFiles(Oid),
-    LoadMoreCommits,
     Reload,
 }
 
@@ -45,6 +44,7 @@ pub enum GitResponse {
     FilesLoaded(Oid, Vec<FileChange>),
     DiffsLoaded(Oid, Vec<FileChange>),
     NewCommitsAppended(Vec<CachedCommit>, usize),
+    NotAGitRepository,
 }
 
 pub struct GitManager {
@@ -62,7 +62,6 @@ impl GitManager {
             while let Ok(cmd) = rx_from_ui.recv() {
                 match cmd {
                     GitCommand::FetchFiles(oid) => worker.fetch_files(oid),
-                    GitCommand::LoadMoreCommits => worker.load_next_chunk(),
                     GitCommand::Reload => worker.reload(),
                 }
             }
@@ -83,25 +82,40 @@ struct GitWorker {
     active_tracks: Vec<Oid>,
     history_fully_read: bool,
     total_repo_commits: usize,
+    is_git_repo: bool,
 }
 
 impl GitWorker {
     fn new(tx: Sender<GitResponse>) -> Self {
+        let repo = Repository::discover(".").ok();
+        let is_git_repo = repo.is_some();
+        
         let mut worker = GitWorker {
-            repo: Repository::discover(".").ok(),
+            repo,
             tx,
             walked_oids: Vec::new(),
             child_counts: HashMap::new(),
             active_tracks: Vec::new(),
             history_fully_read: false,
             total_repo_commits: 0,
+            is_git_repo,
         };
+        
+        // Send NotAGitRepository immediately if not a git repo
+        if !is_git_repo {
+            let _ = worker.tx.send(GitResponse::NotAGitRepository);
+            return worker;
+        }
+        
         worker.initialize_topology();
         worker.load_next_chunk();
         worker
     }
 
     fn initialize_topology(&mut self) {
+        if !self.is_git_repo {
+            return;
+        }
         let Some(ref repo) = self.repo else {
             return;
         };
@@ -127,7 +141,24 @@ impl GitWorker {
     }
 
     fn reload(&mut self) {
-        self.repo = Repository::discover(".").ok();
+        let repo = Repository::discover(".").ok();
+        let is_git_repo = repo.is_some();
+        
+        // Send NotAGitRepository if we just discovered it's not a git repo
+        if !is_git_repo && self.is_git_repo {
+            self.is_git_repo = false;
+            self.repo = repo;
+            self.walked_oids.clear();
+            self.child_counts.clear();
+            self.active_tracks.clear();
+            self.history_fully_read = false;
+            self.total_repo_commits = 0;
+            let _ = self.tx.send(GitResponse::NotAGitRepository);
+            return;
+        }
+        
+        self.is_git_repo = is_git_repo;
+        self.repo = repo;
         self.walked_oids.clear();
         self.child_counts.clear();
         self.active_tracks.clear();
@@ -138,7 +169,7 @@ impl GitWorker {
     }
 
     fn load_next_chunk(&mut self) {
-        if self.history_fully_read || self.repo.is_none() {
+        if self.history_fully_read || !self.is_git_repo {
             return;
         }
 
