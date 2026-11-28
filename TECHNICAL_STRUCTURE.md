@@ -107,7 +107,7 @@ The `ui` module handles all TUI rendering:
 - `get_files_display()`: Formats the affected files list display
 - `styled_diff()`: Syntax highlighting for unified diff format
 
-The error message display shows "   Not a git repository  " in red with bold
+The error message display shows " Not a git repository " in red with bold
 styling, centered in the main pane when the current directory is not a Git
 repository.
 
