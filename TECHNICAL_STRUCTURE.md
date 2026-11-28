@@ -7,28 +7,29 @@ history. It discovers the Git repository in the current directory, builds a
 topological history, renders a colored commit graph, and displays details and
 changed files for the selected commit.
 
-The application is a single binary with two source modules:
+The application is a single binary with three source modules:
 
 ```text
 .
 ├── Cargo.toml
 ├── Cargo.lock
 ├── src/
-│   ├── main.rs
-│   └── git.rs
-└── target/                  # generated build artifacts
+│   ├── main.rs     # App state, event loop, input handling
+│   ├── git.rs      # Git worker thread and operations
+│   └── ui.rs       # TUI rendering logic
+└── target/         # generated build artifacts
 ```
 
 ## Runtime Architecture
 
-The program has two cooperating layers:
+The program has three cooperating layers:
 
 ```text
 Terminal input
       │
       ▼
-  App in main.rs ────────► ratatui rendering
-      │
+  App in main.rs ────────► ratatui rendering ───────► ui.rs
+      │                                          (render_ui)
       │ GitCommand channel
       ▼
  GitManager / GitWorker in git.rs
@@ -46,7 +47,7 @@ Terminal input
 creates an `App` and enters the event loop. Each loop iteration:
 
 1. Consumes any responses received from the Git worker.
-2. Draws the commit list and the two detail panes.
+2. Draws the commit list and the two detail panes via `ui::render_ui`.
 3. Polls for keyboard input.
 
 `App` stores the UI state and presentation caches:
@@ -58,9 +59,12 @@ creates an `App` and enters the event loop. Each loop iteration:
 - Cached file lists keyed by Git object ID.
 - The file request currently being loaded.
 - An optional system clipboard context.
+- `not_a_git_repo` flag indicating whether the current directory is a valid Git repository.
 
-The left pane renders commits. The upper-right pane renders commit metadata,
-and the lower-right pane renders files changed relative to the first parent.
+The three focus modes control keyboard navigation:
+- **Home**: Navigate commits, press `l` to open files/diff views
+- **Files**: Select files from the affected files list, press `h` to return or `l` for diff
+- **Diff**: Scroll the selected file's diff, press `h` to return to files
 
 ### Git integration (`src/git.rs`)
 
@@ -71,6 +75,7 @@ operations do not run directly inside the terminal rendering loop.
 The worker owns:
 
 - An optional `git2::Repository` discovered from the current directory.
+- A flag `is_git_repo` indicating whether repository discovery succeeded.
 - A topologically and time-sorted list of commit IDs.
 - Parent-to-child counts used to identify branch points.
 - Active graph tracks used to assign branch colors and construct display lines.
@@ -80,12 +85,31 @@ The worker owns:
 Commands currently supported are:
 
 - `FetchFiles(Oid)`: calculate or retrieve the changed files for a commit.
-- `LoadMoreCommits`: request additional history loading.
+- `Reload`: reload the repository and reset state.
 
 Responses currently supported are:
 
-- `FilesLoaded(Oid, Vec<String>)`
-- `NewCommitsAppended(Vec<CachedCommit>, usize)`
+- `FilesLoaded(Oid, Vec<FileChange>)`: file list for a commit
+- `DiffsLoaded(Oid, Vec<FileChange>)`: file diffs for a commit
+- `NewCommitsAppended(Vec<CachedCommit>, usize)`: new commits loaded
+- `NotAGitRepository`: sent when repository discovery fails
+
+### UI rendering (`src/ui.rs`)
+
+The `ui` module handles all TUI rendering:
+
+- `render_ui()`: Main entry point that computes visible commits and delegates
+  to appropriate view based on current focus mode
+- `render_home_view()`: Renders the left commit list with commit details and
+  affected files on the right; displays red error message if not a Git repository
+- `render_detail_views()`: Renders commit details on the left, files list and
+  diff on the right
+- `get_files_display()`: Formats the affected files list display
+- `styled_diff()`: Syntax highlighting for unified diff format
+
+The error message display shows "   Not a git repository  " in red with bold
+styling, centered in the main pane when the current directory is not a Git
+repository.
 
 ## Commit Processing
 
@@ -122,14 +146,14 @@ tree, so they produce an empty file list.
 | Key | Action |
 | --- | --- |
 | `q` | Quit |
-| `j` / Down | Move down |
-| `k` / Up | Move up |
+| `j` / Down | Move down (or scroll down in diff view) |
+| `k` / Up | Move up (or scroll up in diff view) |
 | Digits followed by `j` or `k` | Move by a numeric step |
 | `g`, then `g` | Jump to the top |
 | `G` | Jump to the bottom |
 | `z` | Toggle Micro/Macro view |
 | `r` | Refresh repository history |
-| `h` / `l` | Move between the commit tree, affected files, and diff views |
+| `h` / `l` | Move between views (Home ↔ Files ↔ Diff) |
 | Enter | Copy the selected short commit hash |
 
 ## Dependencies
@@ -147,11 +171,10 @@ unit, and aborts on panic to favor a small optimized binary.
 ## Current Implementation Notes
 
 - The Git worker performs the initial history load during startup.
-- `LoadMoreCommits` exists in the command protocol, but the current loader
-  marks history as fully read after its first load; incremental loading is not
-  currently active.
-- Repository discovery failure is represented by `None`; in that state the UI
-  remains active but has no commits to display.
+- Repository discovery failure is detected immediately and the
+  `NotAGitRepository` response is sent to the UI.
+- When not in a Git repository, the main pane displays a red centered error
+  message: "   Not a git repository  "
 - File diffs use only the first parent of a merge commit.
 - Git dates are displayed in `YYYY-MM-DD` form using the commit timestamp in
   UTC.
