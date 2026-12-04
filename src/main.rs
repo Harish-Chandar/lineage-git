@@ -17,13 +17,13 @@ use std::{collections::HashMap, error::Error, io};
 use copypasta::{ClipboardContext, ClipboardProvider};
 
 // define zoom levels
-#[derive(PartialEq)]
+#[derive(PartialEq, Clone, Copy)]
 pub enum ZoomLevel {
     Micro,
     Macro,
 }
 
-#[derive(PartialEq)]
+#[derive(PartialEq, Clone, Copy)]
 pub enum Focus {
     Home,
     Files,
@@ -46,6 +46,12 @@ struct App {
     diff_scroll: u16,
     clipboard: Option<ClipboardContext>,
     not_a_git_repo: bool,
+    search_mode: bool,
+    search_query: String,
+    search_results: Vec<usize>,
+    search_index: usize,
+    case_sensitive: bool,
+    search_view: Focus,  // Which view we're searching in (Home, Diff, etc.)
 }
 
 impl App {
@@ -66,6 +72,12 @@ impl App {
             diff_scroll: 0,
             clipboard: ClipboardContext::new().ok(),
             not_a_git_repo: false,
+            search_mode: false,
+            search_query: String::new(),
+            search_results: Vec::new(),
+            search_index: 0,
+            case_sensitive: false,
+            search_view: Focus::Home,
         }
     }
 
@@ -287,6 +299,145 @@ impl App {
             }
         }
     }
+
+    fn start_search(&mut self) {
+        self.search_mode = true;
+        self.search_query.clear();
+        self.search_results.clear();
+        self.search_index = 0;
+        self.search_view = self.focus;  // Remember which view we started searching in
+    }
+
+    fn clear_search(&mut self) {
+        self.search_mode = false;
+        self.search_query.clear();
+        self.search_results.clear();
+        self.search_index = 0;
+        self.search_view = Focus::Home;
+    }
+
+    fn update_search(&mut self) {
+        if self.search_query.is_empty() {
+            self.search_results.clear();
+            self.search_index = 0;
+            return;
+        }
+
+        // Determine case sensitivity based on query content
+        self.case_sensitive = self.search_query.chars().any(|c| c.is_uppercase());
+
+        let query = if self.case_sensitive {
+            self.search_query.clone()
+        } else {
+            self.search_query.to_lowercase()
+        };
+
+        self.search_results.clear();
+
+        match self.search_view {
+            Focus::Home => {
+                // Search in commit messages
+                let commits: Vec<_> = self.filtered_commits().iter().map(|c| c.message.clone()).collect();
+                for (idx, text) in commits.iter().enumerate() {
+                    let check_text = if self.case_sensitive {
+                        text.clone()
+                    } else {
+                        text.to_lowercase()
+                    };
+                    if check_text.contains(&query) {
+                        self.search_results.push(idx);
+                    }
+                }
+            }
+            Focus::Diff => {
+                // Search in diff content (and file path)
+                let Some(files) = self.selected_files() else {
+                    return;
+                };
+                let Some(file) = files.get(self.selected_file) else {
+                    return;
+                };
+                
+                // Search in both file path and diff content line by line
+                let combined = format!("{}\n{}", file.path, file.diff);
+                let check_text = if self.case_sensitive {
+                    combined.clone()
+                } else {
+                    combined.to_lowercase()
+                };
+                
+                // Track line indices that contain the query
+                let mut current_line = 0;
+                for line in check_text.lines() {
+                    if line.contains(&query) {
+                        self.search_results.push(current_line);
+                    }
+                    current_line += 1;
+                }
+            }
+            Focus::Files => {
+                // Not implemented - search in files view doesn't make much sense
+            }
+        }
+
+        // Clamp search index to valid range
+        if !self.search_results.is_empty() {
+            self.search_index = self.search_index % self.search_results.len();
+        }
+    }
+
+    fn next_search(&mut self) {
+        if self.search_results.is_empty() {
+            return;
+        }
+        self.search_index = (self.search_index + 1) % self.search_results.len();
+    }
+
+    fn prev_search(&mut self) {
+        if self.search_results.is_empty() {
+            return;
+        }
+        if self.search_index == 0 {
+            self.search_index = self.search_results.len() - 1;
+        } else {
+            self.search_index = self.search_index.saturating_sub(1);
+        }
+    }
+
+    fn select_search_result(&mut self) {
+        if self.search_results.is_empty() {
+            return;
+        }
+        
+        match self.search_view {
+            Focus::Home => {
+                let abs_idx = self.search_results[self.search_index];
+                let filtered = self.filtered_commits();
+                let total = filtered.len();
+
+                // Update window to show the result
+                if total > 100 {
+                    self.window_start = std::cmp::min(abs_idx.saturating_sub(15), total - 100);
+                } else {
+                    self.window_start = 0;
+                }
+
+                let relative_idx = abs_idx.saturating_sub(self.window_start);
+                self.state.select(Some(relative_idx));
+                self.update_selected_context();
+            }
+            Focus::Diff => {
+                // Scroll to show the matched line at the top of diff view
+                let matched_line = self.search_results[self.search_index];
+                
+                // Scroll to show matched line (minus 1 to show the actual match line)
+                self.diff_scroll = matched_line.saturating_sub(1) as u16;
+            }
+            Focus::Files => {
+                // Not implemented
+            }
+        }
+    }
 }
 
 fn main() -> Result<(), Box<dyn Error>> {
@@ -320,80 +471,161 @@ fn run_app<B: Backend>(terminal: &mut Terminal<B>, app: &mut App) -> io::Result<
 
         if event::poll(std::time::Duration::from_millis(16))? {
             if let Event::Key(key) = event::read()? {
-                let is_shift = key.modifiers.contains(KeyModifiers::SHIFT);
-                match key.code {
-                    KeyCode::Char('q') => return Ok(()),
-                    KeyCode::Char(c) if c.is_ascii_digit() => {
-                        if !(c == '0' && app.pending_count.is_empty()) {
-                            app.pending_count.push(c);
-                        }
+                // Handle search mode first - all keys go to search when active
+                if app.search_mode {
+                    handle_search_key(app, key);
+                } else {
+                    handle_normal_key(app, key);
+                    // Check for quit after handling key
+                    if key.code == KeyCode::Char('q') {
+                        return Ok(());
                     }
-                    KeyCode::Down | KeyCode::Char('j') => {
-                        let step = app.get_parse_count();
-                        match app.focus {
-                            Focus::Home => app.move_cursor(step, true),
-                            Focus::Files => app.move_file_cursor(step, true),
-                            Focus::Diff => app.scroll_diff(step, true),
-                        }
-                        app.g_key_pressed = false;
-                    }
-                    KeyCode::Up | KeyCode::Char('k') => {
-                        let step = app.get_parse_count();
-                        match app.focus {
-                            Focus::Home => app.move_cursor(step, false),
-                            Focus::Files => app.move_file_cursor(step, false),
-                            Focus::Diff => app.scroll_diff(step, false),
-                        }
-                        app.g_key_pressed = false;
-                    }
-                    KeyCode::Enter => {
-                        if app.focus == Focus::Home {
-                            app.copy_selected_hash();
-                        }
-                    }
-                    KeyCode::Char('h') => match app.focus {
-                        Focus::Home => {}
-                        Focus::Files => app.focus = Focus::Home,
-                        Focus::Diff => app.focus = Focus::Files,
-                    },
-                    KeyCode::Char('l') => match app.focus {
-                        Focus::Home => app.focus = Focus::Files,
-                        Focus::Files => {
-                            app.focus = Focus::Diff;
-                            app.diff_scroll = 0;
-                        }
-                        Focus::Diff => {}
-                    },
-                    KeyCode::Char('r') => {
-                        app.refresh();
-                        app.g_key_pressed = false;
-                    }
-                    KeyCode::Char('z') => {
-                        app.zoom_level = if app.zoom_level == ZoomLevel::Micro {
-                            ZoomLevel::Macro
-                        } else {
-                            ZoomLevel::Micro
-                        };
-                        app.jump_top();
-                    }
-                    KeyCode::Char('G') => {
-                        app.jump_focus_bottom();
-                        app.g_key_pressed = false;
-                    }
-                    KeyCode::Char('g') => {
-                        if is_shift {
-                            app.jump_focus_bottom();
-                            app.g_key_pressed = false;
-                        } else if app.g_key_pressed {
-                            app.jump_focus_top();
-                            app.g_key_pressed = false;
-                        } else {
-                            app.g_key_pressed = true;
-                        }
-                    }
-                    _ => app.g_key_pressed = false,
                 }
             }
         }
+    }
+}
+
+fn handle_search_key(app: &mut App, key: crossterm::event::KeyEvent) {
+    match key.code {
+        KeyCode::Char('/') => {
+            // If focus is Files, ignore / and just exit search mode
+            if app.focus == Focus::Files {
+                app.clear_search();
+            }
+            // Otherwise just redraw with current query (focus back on search)
+        }
+        KeyCode::Char(c) if c.is_ascii() => {
+            app.search_query.push(c);
+            app.update_search();
+            app.select_search_result();
+        }
+        KeyCode::Backspace => {
+            // Clear the query if it's empty or would become empty after pop
+            if app.search_query.is_empty() {
+                app.clear_search();
+            } else {
+                app.search_query.pop();
+                app.update_search();
+                app.select_search_result();
+            }
+        }
+        KeyCode::Esc => {
+            app.clear_search();
+        }
+        KeyCode::Enter => {
+            // Just exit search mode, keep the query for potential later use
+            // The search was already executed as the user typed
+            app.search_mode = false;
+        }
+        KeyCode::Char('n') => {
+            app.next_search();
+            app.select_search_result();
+        }
+        KeyCode::Char('N') => {
+            app.prev_search();
+            app.select_search_result();
+        }
+        _ => {}
+    }
+}
+
+fn handle_normal_key(app: &mut App, key: crossterm::event::KeyEvent) {
+    let is_shift = key.modifiers.contains(KeyModifiers::SHIFT);
+    match key.code {
+        KeyCode::Char('/') => {
+            // Don't allow search in Files view
+            if app.focus != Focus::Files {
+                app.start_search();
+            }
+            app.g_key_pressed = false;
+        }
+        KeyCode::Char('q') => {}
+        // Handle search navigation in normal mode when search results exist
+        KeyCode::Char('n') => {
+            if !app.search_results.is_empty() {
+                app.search_index = (app.search_index + 1) % app.search_results.len();
+                app.select_search_result();
+            }
+        }
+        KeyCode::Char('N') => {
+            if !app.search_results.is_empty() {
+                if app.search_index == 0 {
+                    app.search_index = app.search_results.len() - 1;
+                } else {
+                    app.search_index = app.search_index.saturating_sub(1);
+                }
+                app.select_search_result();
+            }
+        }
+        KeyCode::Char(c) if c.is_ascii_digit() => {
+            if !(c == '0' && app.pending_count.is_empty()) {
+                app.pending_count.push(c);
+            }
+        }
+        KeyCode::Down | KeyCode::Char('j') => {
+            let step = app.get_parse_count();
+            match app.focus {
+                Focus::Home => app.move_cursor(step, true),
+                Focus::Files => app.move_file_cursor(step, true),
+                Focus::Diff => app.scroll_diff(step, true),
+            }
+            app.g_key_pressed = false;
+        }
+        KeyCode::Up | KeyCode::Char('k') => {
+            let step = app.get_parse_count();
+            match app.focus {
+                Focus::Home => app.move_cursor(step, false),
+                Focus::Files => app.move_file_cursor(step, false),
+                Focus::Diff => app.scroll_diff(step, false),
+            }
+            app.g_key_pressed = false;
+        }
+        KeyCode::Enter => {
+            if app.focus == Focus::Home {
+                app.copy_selected_hash();
+            }
+        }
+        KeyCode::Char('h') => match app.focus {
+            Focus::Home => {}
+            Focus::Files => app.focus = Focus::Home,
+            Focus::Diff => app.focus = Focus::Files,
+        },
+        KeyCode::Char('l') => match app.focus {
+            Focus::Home => app.focus = Focus::Files,
+            Focus::Files => {
+                app.focus = Focus::Diff;
+                app.diff_scroll = 0;
+            }
+            Focus::Diff => {}
+        },
+        KeyCode::Char('r') => {
+            app.refresh();
+            app.g_key_pressed = false;
+        }
+        KeyCode::Char('z') => {
+            app.zoom_level = if app.zoom_level == ZoomLevel::Micro {
+                ZoomLevel::Macro
+            } else {
+                ZoomLevel::Micro
+            };
+            app.jump_top();
+        }
+        KeyCode::Char('G') => {
+            app.jump_focus_bottom();
+            app.g_key_pressed = false;
+        }
+        KeyCode::Char('g') => {
+            if is_shift {
+                app.jump_focus_bottom();
+                app.g_key_pressed = false;
+            } else if app.g_key_pressed {
+                app.jump_focus_top();
+                app.g_key_pressed = false;
+            } else {
+                app.g_key_pressed = true;
+            }
+        }
+        _ => app.g_key_pressed = false,
     }
 }

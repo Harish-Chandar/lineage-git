@@ -60,11 +60,32 @@ creates an `App` and enters the event loop. Each loop iteration:
 - The file request currently being loaded.
 - An optional system clipboard context.
 - `not_a_git_repo` flag indicating whether the current directory is a valid Git repository.
+- Search state including query, results list, current index, case sensitivity, and search view.
 
 The three focus modes control keyboard navigation:
 - **Home**: Navigate commits, press `l` to open files/diff views
 - **Files**: Select files from the affected files list, press `h` to return or `l` for diff
 - **Diff**: Scroll the selected file's diff, press `h` to return to files
+
+Search functionality is available:
+- **`/`**: Enter search mode (in Home or Diff view only)
+- **`/` in search mode**: Return focus to search query (in Diff view), or exit search mode (in Files view)
+- **`Esc`**: Clear search and exit search mode
+- **`Enter` in search mode**: Exit search mode (keep query)
+- **`n`**: Next search result (case-insensitive search) or next match in current view
+- **`N`**: Previous search result (case-insensitive search) or previous match in current view
+- **Backspace**: Delete last character from query, exit search mode if query becomes empty
+
+Search is context-aware:
+- **Home view**: Searches commit messages (case-insensitive by default, case-sensitive if query contains any uppercase)
+- **Diff view**: Searches both file path and diff content line by line, scrolls to show matched lines
+- **Files view**: Search cannot be activated - `/` key is ignored line by line, scrolls to show matched lines
+- **Files view**: Search cannot be activated - `/` key is ignored
+
+Search UI:
+- Search bar appears on the bottom line of the currently focused pane (Home or Diff)
+- Search count shows in bottom-right corner as " x/n " when search results exist
+- Search bar format: ` / <query> ` with borders
 
 ### Git integration (`src/git.rs`)
 
@@ -102,12 +123,13 @@ The `ui` module handles all TUI rendering:
   to appropriate view based on current focus mode
 - `render_home_view()`: Renders the left commit list with commit details and
   affected files on the right; displays red error message if not a Git repository
+  and shows search bar/status when in search mode
 - `render_detail_views()`: Renders commit details on the left, files list and
   diff on the right
 - `get_files_display()`: Formats the affected files list display
 - `styled_diff()`: Syntax highlighting for unified diff format
 
-The error message display shows " Not a git repository " in red with bold
+The error message display shows "   Not a git repository  " in red with bold
 styling, centered in the main pane when the current directory is not a Git
 repository.
 
@@ -149,6 +171,13 @@ tree, so they produce an empty file list.
 | `j` / Down | Move down (or scroll down in diff view) |
 | `k` / Up | Move up (or scroll up in diff view) |
 | Digits followed by `j` or `k` | Move by a numeric step |
+| `/` | Enter search mode (in Home or Diff view only) |
+| `/` in search mode | Return focus to search query (in Diff view), exit search mode (in Files view) |
+| `Esc` in search mode | Clear search and exit |
+| `Enter` in search mode | Exit search mode (keep query) |
+| `n` | Next search result or next match |
+| `N` | Previous search result or previous match |
+| Backspace | Delete last character from query, exit search mode if empty |
 | `g`, then `g` | Jump to the top |
 | `G` | Jump to the bottom |
 | `z` | Toggle Micro/Macro view |
@@ -175,6 +204,12 @@ unit, and aborts on panic to favor a small optimized binary.
   `NotAGitRepository` response is sent to the UI.
 - When not in a Git repository, the main pane displays a red centered error
   message: "   Not a git repository  "
+- Search is context-aware:
+  - **Home view**: Searches commit messages (case-insensitive by default, case-sensitive if query contains any uppercase)
+  - **Diff view**: Searches both file path and diff content (case-insensitive by default)
+- Search displays result counter in bottom-right as "x/n".
+- Search bar appears on the bottom line of the currently focused pane (Home or Diff view)
+- Search bar format: ` / <query> ` with borders on top/left/right, search bar has bottom border
 - File diffs use only the first parent of a merge commit.
 - Git dates are displayed in `YYYY-MM-DD` form using the commit timestamp in
   UTC.

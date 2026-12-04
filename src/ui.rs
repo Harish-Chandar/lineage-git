@@ -1,6 +1,6 @@
 use crate::{App, Focus};
 use ratatui::{
-    layout::{Constraint, Direction, Layout},
+    layout::{Constraint, Direction, Layout, Rect},
     style::{Color, Modifier, Style},
     text::{Line, Span, Text},
     widgets::{Block, Borders, List, ListItem, ListState, Paragraph, Wrap},
@@ -35,7 +35,7 @@ pub fn render_ui(f: &mut Frame, app: &mut App) {
 
     // Fix: Explicitly remove row height expansion logic by forcing the widget layout tree to sit flat
     let graph_block = List::new(items)
-        .block(Block::default().title(title).borders(Borders::ALL))
+        .block(Block::default().title(title.clone()).borders(Borders::ALL))
         .highlight_style(
             Style::default()
                 .bg(Color::DarkGray)
@@ -55,14 +55,14 @@ pub fn render_ui(f: &mut Frame, app: &mut App) {
     }
 
     if app.focus == Focus::Home {
-        render_home_view(f, app, &graph_block, &details_str);
+        render_home_view(f, app, &graph_block, &title, &details_str);
         return;
     }
 
     render_detail_views(f, app, &details_str);
 }
 
-fn render_home_view(f: &mut Frame, app: &mut App, graph_block: &List, details_str: &str) {
+fn render_home_view(f: &mut Frame, app: &mut App, graph_block: &List, title: &str, details_str: &str) {
     let chunks = Layout::default()
         .direction(Direction::Horizontal)
         .constraints([Constraint::Percentage(60), Constraint::Percentage(40)].as_ref())
@@ -71,17 +71,52 @@ fn render_home_view(f: &mut Frame, app: &mut App, graph_block: &List, details_st
         .direction(Direction::Vertical)
         .constraints([Constraint::Percentage(50), Constraint::Percentage(50)].as_ref())
         .split(chunks[1]);
-    let files = get_files_display(app);
-
-    // Display error message if not a git repository
-    if app.not_a_git_repo {
-        f.render_widget(
-            Paragraph::new("   Not a git repository  ")
-                .block(Block::default().title(" lineage ").borders(Borders::ALL))
-                .style(Style::default().fg(Color::Red).add_modifier(Modifier::BOLD))
-                .alignment(ratatui::layout::Alignment::Center),
+    
+    // If in search mode, show search bar on the bottom line of graph area
+    if app.search_mode {
+        let search_bar = format!(" / {} ", app.search_query);
+        
+        // Draw the graph block without bottom border, search bar goes below it
+        let block = Block::default()
+            .title(title)
+            .borders(Borders::TOP | Borders::LEFT | Borders::RIGHT);
+        
+        // Use an empty block for the bottom line to render the search bar
+        let search_block = Block::default()
+            .title(search_bar)
+            .title_style(Style::default().fg(Color::White))
+            .borders(Borders::BOTTOM);
+        
+        f.render_stateful_widget(
+            graph_block.clone().block(block),
             chunks[0],
+            &mut app.state,
         );
+        
+        // Render search bar at bottom of graph area
+        let search_area = Rect::new(
+            chunks[0].x,
+            chunks[0].y + chunks[0].height - 1,
+            chunks[0].width,
+            1,
+        );
+        f.render_widget(search_block, search_area);
+        
+        // Render search count in bottom-right of right pane
+        if !app.search_results.is_empty() {
+            let count_str = format!(" {} / {} ", app.search_index + 1, app.search_results.len());
+            let count_area = Rect::new(
+                chunks[1].x + chunks[1].width - count_str.len() as u16 - 2,
+                chunks[1].y + chunks[1].height - 1,
+                count_str.len() as u16,
+                1,
+            );
+            f.render_widget(
+                Paragraph::new(count_str),
+                count_area,
+            );
+        }
+        
         f.render_widget(
             Paragraph::new(details_str)
                 .block(Block::default().title(" Details ").borders(Borders::ALL))
@@ -90,7 +125,7 @@ fn render_home_view(f: &mut Frame, app: &mut App, graph_block: &List, details_st
             right_chunks[0],
         );
         f.render_widget(
-            Paragraph::new(files)
+            Paragraph::new(get_files_display(app))
                 .block(
                     Block::default()
                         .title(" Affected Files ")
@@ -99,27 +134,44 @@ fn render_home_view(f: &mut Frame, app: &mut App, graph_block: &List, details_st
                 .style(Style::default().fg(Color::Green)),
             right_chunks[1],
         );
-        return;
+    } else {
+        // Normal mode - just render normally
+        f.render_stateful_widget(
+            graph_block.clone().block(Block::default().title(title).borders(Borders::ALL)),
+            chunks[0],
+            &mut app.state,
+        );
+        
+        // Show search count even when not in search mode (if there are results)
+        if !app.search_results.is_empty() {
+            let count_str = format!(" {} / {} ", app.search_index + 1, app.search_results.len());
+            let count_area = Rect::new(
+                chunks[1].x + chunks[1].width - count_str.len() as u16 - 2,
+                chunks[1].y + chunks[1].height - 1,
+                count_str.len() as u16,
+                1,
+            );
+            f.render_widget(Paragraph::new(count_str), count_area);
+        }
+        
+        f.render_widget(
+            Paragraph::new(details_str)
+                .block(Block::default().title(" Details ").borders(Borders::ALL))
+                .style(Style::default().fg(Color::Yellow))
+                .wrap(Wrap { trim: false }),
+            right_chunks[0],
+        );
+        f.render_widget(
+            Paragraph::new(get_files_display(app))
+                .block(
+                    Block::default()
+                        .title(" Affected Files ")
+                        .borders(Borders::ALL),
+                )
+                .style(Style::default().fg(Color::Green)),
+            right_chunks[1],
+        );
     }
-
-    f.render_stateful_widget(graph_block, chunks[0], &mut app.state);
-    f.render_widget(
-        Paragraph::new(details_str)
-            .block(Block::default().title(" Details ").borders(Borders::ALL))
-            .style(Style::default().fg(Color::Yellow))
-            .wrap(Wrap { trim: false }),
-        right_chunks[0],
-    );
-    f.render_widget(
-        Paragraph::new(files)
-            .block(
-                Block::default()
-                    .title(" Affected Files ")
-                    .borders(Borders::ALL),
-            )
-            .style(Style::default().fg(Color::Green)),
-        right_chunks[1],
-    );
 }
 
 fn render_detail_views(f: &mut Frame, app: &App, details_str: &str) {
@@ -169,40 +221,108 @@ fn render_detail_views(f: &mut Frame, app: &App, details_str: &str) {
         .get(app.selected_file)
         .map(|file| file.diff.as_str())
         .unwrap_or("No file selected");
-    let diff_block = Block::default()
-        .title(if app.focus == Focus::Diff {
-            " Git Diff [focus] "
+    
+    // If in search mode for diff view, show search bar below the diff
+    if app.search_view == Focus::Diff && app.search_mode {
+        let search_bar = format!(" / {} ", app.search_query);
+        
+        let diff_block = Block::default()
+            .title(if app.focus == Focus::Diff {
+                " Git Diff [focus] "
+            } else {
+                " Git Diff "
+            })
+            .borders(Borders::TOP | Borders::LEFT | Borders::RIGHT);
+        
+        let search_block = Block::default()
+            .title(search_bar)
+            .title_style(Style::default().fg(Color::White))
+            .borders(Borders::BOTTOM);
+        
+        // Calculate the area for diff content (minus bottom line for search bar)
+        let diff_area = Rect::new(
+            columns[1].x,
+            columns[1].y,
+            columns[1].width,
+            columns[1].height - 1,
+        );
+        
+        // Calculate the area for search bar
+        let search_area = Rect::new(
+            columns[1].x,
+            columns[1].y + columns[1].height - 1,
+            columns[1].width,
+            1,
+        );
+        
+        if diff == "File is not human readable" {
+            f.render_widget(
+                Paragraph::new("File is not human readable")
+                    .block(diff_block)
+                    .alignment(ratatui::layout::Alignment::Center),
+                diff_area,
+            );
         } else {
-            " Git Diff "
-        })
-        .borders(Borders::ALL);
-    if diff == "File is not human readable" {
-        let pattern = (0..columns[1].height.saturating_sub(2))
-            .map(|_| "# ".repeat((columns[1].width.saturating_sub(2) as usize / 2).max(1)))
-            .collect::<Vec<_>>()
-            .join("\n");
-        f.render_widget(
-            Paragraph::new(Text::from(Line::styled(
-                pattern,
-                Style::default().fg(Color::DarkGray),
-            )))
-            .block(diff_block.clone()),
-            columns[1],
-        );
-        f.render_widget(
-            Paragraph::new("File is not human readable")
-                .block(diff_block)
-                .alignment(ratatui::layout::Alignment::Center),
-            columns[1],
-        );
+            f.render_widget(
+                Paragraph::new(styled_diff(diff, app.diff_scroll as usize))
+                    .block(diff_block)
+                    .scroll((app.diff_scroll, 0))
+                    .wrap(Wrap { trim: false }),
+                diff_area,
+            );
+        }
+        
+        f.render_widget(search_block, search_area);
+        
+        // Show search count in bottom-right
+        if !app.search_results.is_empty() {
+            let count_str = format!(" {} / {} ", app.search_index + 1, app.search_results.len());
+            let count_area = Rect::new(
+                columns[1].x + columns[1].width - count_str.len() as u16 - 2,
+                columns[1].y + columns[1].height - 1,
+                count_str.len() as u16,
+                1,
+            );
+            f.render_widget(Paragraph::new(count_str), count_area);
+        }
     } else {
-        f.render_widget(
-            Paragraph::new(styled_diff(diff, app.diff_scroll as usize))
-                .block(diff_block)
-                .scroll((app.diff_scroll, 0))
-                .wrap(Wrap { trim: false }),
-            columns[1],
-        );
+        // Normal mode
+        let diff_block = Block::default()
+            .title(if app.focus == Focus::Diff {
+                " Git Diff [focus] "
+            } else {
+                " Git Diff "
+            })
+            .borders(Borders::ALL);
+        
+        if diff == "File is not human readable" {
+            f.render_widget(
+                Paragraph::new("File is not human readable")
+                    .block(diff_block)
+                    .alignment(ratatui::layout::Alignment::Center),
+                columns[1],
+            );
+        } else {
+            f.render_widget(
+                Paragraph::new(styled_diff(diff, app.diff_scroll as usize))
+                    .block(diff_block)
+                    .scroll((app.diff_scroll, 0))
+                    .wrap(Wrap { trim: false }),
+                columns[1],
+            );
+        }
+        
+        // Show search count in bottom-right
+        if !app.search_results.is_empty() {
+            let count_str = format!(" {} / {} ", app.search_index + 1, app.search_results.len());
+            let count_area = Rect::new(
+                columns[1].x + columns[1].width - count_str.len() as u16 - 2,
+                columns[1].y + columns[1].height - 1,
+                count_str.len() as u16,
+                1,
+            );
+            f.render_widget(Paragraph::new(count_str), count_area);
+        }
     }
 }
 

@@ -29,6 +29,13 @@ fi
 
 echo "Installing lineage to $INSTALL_DIR..."
 
+# Kill any running lineage processes
+# Use a subprocess to avoid matching the current script
+if command -v pkill >/dev/null 2>&1; then
+    (pkill -f "^lineage$" 2>/dev/null || true) &
+fi
+sleep 0.2
+
 if [[ "$USE_SUDO" == true ]]; then
     sudo mkdir -p "$INSTALL_DIR"
     sudo cp "$TARGET_DIR/lineage" "$INSTALL_DIR/lineage"
