@@ -79,7 +79,6 @@ Search functionality is available:
 Search is context-aware:
 - **Home view**: Searches commit messages (case-insensitive by default, case-sensitive if query contains any uppercase)
 - **Diff view**: Searches both file path and diff content line by line, scrolls to show matched lines
-- **Files view**: Search cannot be activated - `/` key is ignored line by line, scrolls to show matched lines
 - **Files view**: Search cannot be activated - `/` key is ignored
 
 Search UI:
