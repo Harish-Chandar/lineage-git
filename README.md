@@ -1,5 +1,10 @@
 # lineage
 
+<p align="center">
+  <img src="images/lineage1.png" alt="Commit graph and summary view" width="49%" />
+  <img src="images/lineage2.png" alt="Commit details and diff view" width="49%" />
+</p>
+
 A terminal UI for browsing Git history. Renders a commit graph and shows
 details, affected files, and searchable diffs for the selected commit.
 
